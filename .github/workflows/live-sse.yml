@@ -1,0 +1,99 @@
+name: live-sse
+
+# 直播中「实时」抓弦月回响 —— 消费 48fan 的 SSE 弹幕流。
+#
+# 为什么必须有这个：口袋48 自己的 NIM 长连接我们连不上（匿名 / IM SDK / node-nim /
+# 日本 / 杭州出口全部 403，连错 token 也 403 ⇒ 应用级拒绝）。而 48fan 把 NIM 消息
+# 转成了公开的 HTTP SSE，直播进行中就能收到 `PRESENT_NORMAL` 送礼事件。
+#
+# 🔴 硬限制：**同一个出口 IP 最多同时挂 ~6 条弹幕流**（第 7 条 start 就 429，等多久都没用；
+#    但已建过会话的房间重连 reused 不吃配额）。所以这里用 matrix 起多个 job 分片：
+#    每个 job 是独立 runner（独立出口 IP），只负责 liveId % SHARDS == SHARD 的那一片。
+#
+# 与 LRC 补抓的关系：两边都会拿到同一场直播的礼物，时间戳口径不同，worker 的去重键对不上
+# ⇒ 会重复计分。所以本任务会把「从头实时覆盖到的场次」登记到 /api/gift/covered，
+# backfill-live-gift.mjs 扫到这些场次直接跳过；中途才参与的不登记（宁可重复也不漏）。
+#
+# 时长：单 job 上限 6 小时，跑 330 分钟后由最后一个 shard 拨下一轮接力；
+# 另有每 6 小时 cron 兜底，接力链断了也能自己恢复。
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: '跑多少分钟后主动退出'
+        default: '330'
+      shards:
+        description: '分片数（= 并发 job 数，每个 job 约 6 路）'
+        default: '9'
+  schedule:
+    - cron: '7 */6 * * *'
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        # GitHub Actions 的 matrix 需要静态值。10 片 × 6 路 = **60 个在播场次**。
+        # 🔴 免费并发（20，且是**账号级**、还要跟补档站等其它仓库共享）是硬天花板：
+        #    实测 12 片（=12 个常驻 runner）时，红蓝快扫与直播回放快抓直接被排队 9 分钟以上，
+        #    房间侧红蓝分反过来开始丢 ⇒ 得不偿失。10 片是「覆盖」与「不饿死快扫」的平衡点。
+        #    要真扩到 30 片（180 路，覆盖直播高峰绰绰有余）必须先把并发额度升到 60。
+        # 🔴🔴 改这里**必须**同步下面的 SHARDS —— 现在它读 strategy.job-total，自动跟着走。
+        #    2026-10-31 就是因为 matrix 改成 7 而 SHARDS 还写死 10，
+        #    导致 hash%10 ∈ {7,8,9} 的直播间**永远没有实例去连**（约 24% 场次整场空白，
+        #    秦箐忆 10-31 18:36–20:12 的红蓝直播分就是这么丢的）。
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    concurrency:
+      group: live-sse-${{ matrix.shard }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 消费弹幕流（分片 ${{ matrix.shard }}/${{ strategy.job-total }}）
+        run: node live-sse-sync.mjs
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
+          INGEST_TOKEN: ${{ secrets.INGEST_TOKEN }}
+          RUN_MINUTES: ${{ inputs.minutes || '330' }}
+          # 🔴 用 strategy.job-total 而不是写死数字：matrix 加/减片时自动跟随。
+          #    写死过一次（matrix 7 而 SHARDS=10），结果 30% 的 hash 分片没人负责。
+          SHARDS: ${{ strategy.job-total }}
+          SHARD: ${{ matrix.shard }}
+          # 🔴 每片容量 10，不是 6 —— 2026-10-31 实测推翻了旧结论：
+          #    同一出口 IP 连开 10 条会话全部 200（只 1 条 429），因为 48fan 的观看会话
+          #    是**按 liveId 复用**的（/start 回 `reused:true`），复用不占本 IP 配额。
+          #    真正吃配额的只有「第一次给某个 liveId 建会话」。卡在 6 会让大量
+          #    本来能直接复用的房间白等（旧配置 7 片 × 6 = 42 路，58 场在播时必漏 16 场）。
+          #    10 片 × 10 = 100 路，直播高峰也放得下。
+          #    即使某片撞上「要新建的第 7+ 条」被 429，也只是那一个房间退避重试，不影响整片。
+          MAX_ROOMS: '10'
+          START_PER_MIN: '12'
+          GAP_MS: '5000'
+
+  # 🔴 接力必须等**所有 shard 都结束**再拨：否则 shard 0 先结束时拨了新一轮，
+  #    而老一轮的其它 shard 还在跑，同一片就会有两份实例同时挂流 ⇒ 对 48fan 压力翻倍、也容易吃 429。
+  relay:
+    needs: stream
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拨下一轮
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "本轮 ${GITHUB_WORKFLOW} 全部 shard 结束，拨下一轮"
+          gh workflow run "${{ github.workflow }}" --ref main || echo "dispatch 失败（cron 兜底会补）"
