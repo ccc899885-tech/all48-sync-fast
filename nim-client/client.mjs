@@ -60,7 +60,7 @@ const DEBUG = !!process.env.DEBUG;
 const WRITE_GIFT = process.env.NO_GIFT !== '1';
 const WRITE_LV = process.env.NO_LV !== '1';
 const WRITE_MSG = process.env.NO_MSG !== '1';
-const MAX_LIVE = Math.max(1, Number(process.env.MAX_LIVE || 40));
+const MAX_LIVE = Math.max(1, Number(process.env.MAX_LIVE || 80));
 const LIVE_POLL_MS = Math.max(5000, Number(process.env.LIVE_POLL_MS || 12000));
 const REPORT_MS = Math.max(2000, Number(process.env.REPORT_MS || 5000));
 const SUB_BATCH = Math.max(1, Number(process.env.SUB_BATCH || 10));
@@ -1218,7 +1218,13 @@ function attachLive(creds, live) {
   });
   entry.client = client;
   lives.set(String(live.liveId), entry);
-  client.connect().catch((e) => log(`[LIVE] ${live.ownerName} 连接失败 ${String(e?.message || e).slice(0, 60)}`));
+  client.connect().catch((e) => {
+    log(`[LIVE] ${live.ownerName} 连接失败 ${String(e?.message || e).slice(0, 60)}`);
+    /* 连不上的条目别留在 lives 里：否则 pollLives 的 lives.has() 会永远跳过它，
+       这个直播间就再也连不上了。删掉让下一轮重新 attach。 */
+    if (lives.get(String(live.liveId)) === entry) lives.delete(String(live.liveId));
+    try { client.destroy(); } catch { /* ignore */ }
+  });
 }
 
 /* 🔴 2026-12-31 站长：「直播间礼物用直播间云信聊天室的消息推送」「48fan 做成兜底」。
@@ -1257,7 +1263,15 @@ async function msg48LiveOne(liveId) {
   return (j && j.success && j.content) || {};
 }
 
+let livePollBusy = false;
 async function pollLives(creds) {
+  /* 🔴 2027-01-01 修：pollLives 每 12 秒被 setInterval 调一次，但一轮要逐个
+     getLiveOne（61 个在播时一轮 20~60 秒）⇒ 上一轮没跑完下一轮又进来，同一个
+     直播间被并发 attach 多条连接（日志：同秒 7 条「已连」+ 47k 次 416）⇒ 云信拒连、
+     礼物漏抓（站长 23:30:06 王语晨直播间用爱发电没抓到就是这个）。
+     加单飞锁：一轮没跑完不重入。 */
+  if (livePollBusy) return;
+  livePollBusy = true;
   try {
     let list = [];
     try { list = await liveList48fan(); } catch (e) { log('48fan 直播列表失败：' + String(e?.message || e).slice(0, 80)); }
@@ -1278,22 +1292,35 @@ async function pollLives(creds) {
         continue;
       }
       if (!one.roomId) continue;
+      const rid = String(one.roomId);
+      /* 同一个聊天室（roomId）只连一条：liveId 换了就改 key 复用，不重新 attach */
+      let reuse = null;
+      for (const [k, e] of lives) if (String(e.roomId) === rid) { reuse = [k, e]; break; }
+      if (reuse) {
+        const [oldId, e] = reuse;
+        if (oldId !== liveId) { lives.delete(oldId); e.liveId = liveId; lives.set(liveId, e); }
+        continue;
+      }
       attachLive(creds, {
-        liveId, roomId: String(one.roomId),
+        liveId, roomId: rid,
         ownerId: String((one.user && one.user.userId) || ''),
         ownerName: String((one.user && (one.user.userName || one.user.nickname)) || x.nickname || ''),
       });
       await new Promise((r) => setTimeout(r, 120));
     }
-    // 收拾已下播的
+    // 收拾已下播的（连续 2 轮不在列表才断，防列表抖动来回断连重连）
     for (const [id, e] of lives) {
-      if (seenIds.has(id)) continue;
+      if (seenIds.has(id)) { e.miss = 0; continue; }
+      e.miss = (e.miss || 0) + 1;
+      if (e.miss < 2) continue;
       try { e.client.destroy(); } catch { /* ignore */ }
       lives.delete(id);
       log(`[LIVE] 下播 ${e.ownerName}`);
     }
   } catch (e) {
     log('直播列表拉取失败：' + String(e?.message || e).slice(0, 90));
+  } finally {
+    livePollBusy = false;
   }
 }
 
