@@ -1,0 +1,68 @@
+# 直播鸡腿榜 · 实时主源（云信聊天室消息推送）
+#
+# 站长 2026-12-31：
+#   「用了我们的方式监听了，然后更新礼物呗，然后其他的 48fan 可以做成兜底，按之前的逻辑。
+#     重复的就不要统计，就要去重，不要重复统计。」
+#
+# 做法：live-nim-watch.mjs 直接用我们的云信聊天室客户端（nim-client/chatroom.cjs，commonlink 协议）
+# 进每个在播直播间的聊天室，解析 remoteExtension 里的 PRESENT_* 礼物消息：
+#   giftInfo = { giftId, giftName, giftNum, money, acceptUser:{userId,...} }
+# → POST /api/lv/all（room=2, ch='nim'）。
+# 48fan 的 live-sse.yml 继续跑（ch='sse'）做兜底；worker 写入层有「直播跨通道模糊去重」
+# （room=2，±60s，同 mid|礼物|份数|送礼人 一对一，ch 不同才判重）⇒ 同一笔只留一条。
+#
+# 常驻方式与 live-sse 一样：单 job 跑 330 分钟后自己退出，relay 拨下一轮；每 6 小时 cron 兜底。
+name: 直播鸡腿 · NIM 聊天室实时
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: '跑多少分钟后主动退出'
+        default: '330'
+  schedule:
+    - cron: '13 */6 * * *'
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: live-nim
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 监听在播直播间的聊天室消息
+        run: node live-nim-watch.mjs
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
+          INGEST_TOKEN: ${{ secrets.INGEST_TOKEN }}
+          POCKET48_TOKEN: ${{ secrets.POCKET48_TOKEN }}
+          SCRAPE_PROXY: ${{ secrets.SCRAPE_PROXY }}
+          RUN_MINUTES: ${{ inputs.minutes || '330' }}
+          ROOMS_MAX: '20'
+          FLUSH_MS: '15000'
+
+  relay:
+    needs: watch
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拨下一轮
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "本轮 ${GITHUB_WORKFLOW} 结束，拨下一轮"
+          gh workflow run "${{ github.workflow }}" --ref main || echo "dispatch 失败（cron 兜底会补）"
