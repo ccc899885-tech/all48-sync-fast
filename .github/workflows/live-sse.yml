@@ -68,6 +68,10 @@ jobs:
         env:
           SITE_URL: ${{ vars.SITE_URL }}
           INGEST_TOKEN: ${{ secrets.INGEST_TOKEN }}
+          # 2026-12-31：48fan 的 /api/member-lives 在部分 runner IP 上整轮返回空（跨年夜 03:27–08:55
+          # 多片「在播列表为空」）⇒ 在播列表为空时用官方 getLiveList 兜底，需要 token + 国内代理出口。
+          POCKET48_TOKEN: ${{ secrets.POCKET48_TOKEN }}
+          SCRAPE_PROXY: ${{ secrets.SCRAPE_PROXY }}
           RUN_MINUTES: ${{ inputs.minutes || '330' }}
           # 🔴 用 strategy.job-total 而不是写死数字：matrix 加/减片时自动跟随。
           #    写死过一次（matrix 7 而 SHARDS=10），结果 30% 的 hash 分片没人负责。
@@ -80,9 +84,11 @@ jobs:
           #    本来能直接复用的房间白等（旧配置 7 片 × 6 = 42 路，58 场在播时必漏 16 场）。
           #    10 片 × 10 = 100 路，直播高峰也放得下。
           #    即使某片撞上「要新建的第 7+ 条」被 429，也只是那一个房间退避重试，不影响整片。
-          MAX_ROOMS: '10'
-          START_PER_MIN: '12'
-          GAP_MS: '5000'
+          # 2026-12-31 跨年夜：在播峰值 17 个/片（>10 装不下）；提到 14 并在脚本里把 clientId 固定
+          # 复用会话 / 429 指数冷却，新建节奏放慢一点（GAP 6s / 10 次每分钟）。
+          MAX_ROOMS: '14'
+          START_PER_MIN: '10'
+          GAP_MS: '6000'
 
   # 🔴 接力必须等**所有 shard 都结束**再拨：否则 shard 0 先结束时拨了新一轮，
   #    而老一轮的其它 shard 还在跑，同一片就会有两份实例同时挂流 ⇒ 对 48fan 压力翻倍、也容易吃 429。
