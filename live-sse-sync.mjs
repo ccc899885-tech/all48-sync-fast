@@ -34,6 +34,7 @@
  */
 import http from 'node:http';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import { priceOf } from './lib/gift-price.mjs';
 
 const F48 = process.env.F48_BASE || 'https://48fan.com';
@@ -100,6 +101,7 @@ let pendingLv = [];        // 待上报（**每一款**礼物，进鸡腿榜 lv:
 const covered = new Map(); // liveId -> 首次建连成功的时间（给 LRC 补抓判断要不要跳过）
 
 let stopped = false;
+let consec429 = 0;         // 连续 429 次数（指数冷却用；成功连上清零）
 let lastScanAt = 0;
 let scanBusy = false;
 let connecting = false;    // 同一时刻只建一条连接（串行）
@@ -121,6 +123,16 @@ const uuid = () => 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) =
   const r = (Math.random() * 16) | 0;
   return (c === 'x' ? r : (r & 3) | 8).toString(16);
 });
+
+/** 🔴 稳定 clientId（2026-12-31 跨年夜 429 事故）：
+ *  48fan 的 /start 对「已有会话」返回 reused=true、不占本 IP 的「新建会话」配额；
+ *  原来每轮 job 重启都换随机 uuid ⇒ 每个在播场次都被当成新建会话，
+ *  跨年夜同时 100+ 间开播时每片配额打满、整晚反复 429（已连 1~5 个 / 在播 10~17 个）。
+ *  改成按 liveId 的确定性 uuid（md5 排成 uuid 形状）⇒ 新一轮重启直接复用旧会话。 */
+function stableClientId(liveId) {
+  const h = createHash('md5').update('all48-live-sse:' + String(liveId)).digest('hex');
+  return [h.slice(0, 8), h.slice(8, 12), '4' + h.slice(13, 16), '8' + h.slice(17, 20), h.slice(20, 32)].join('-');
+}
 
 function bjDay(ts) {
   return new Date(Number(ts) + BJ).toISOString().slice(0, 10).replace(/-/g, '');
@@ -145,18 +157,65 @@ async function f48Json(path, timeout = 25000) {
   try { return JSON.parse(txt); } catch { throw new Error('不是 JSON: ' + txt.slice(0, 80)); }
 }
 
-/** 在播列表：48fan 自己认可的 68~75 场（🔴 不带 UA 会返回空数组，它按 UA 过滤） */
+/** 在播列表（主源）：48fan 自己认可的 68~75 场（🔴 不带 UA 会返回空数组，它按 UA 过滤） */
+async function fetchLives48fan() {
+  const d = await f48Json('/api/member-lives');
+  return (d.lives || []).map((x) => ({
+    liveId: String(x.liveId),
+    nick: String(x.nickname || ''),
+    status: x.statusText || '',
+    online: Number(x.onlineNum) || 0,
+    // startTime 是北京时间 'YYYY-MM-DD HH:mm'（分钟精度）。
+    // 🔴 只对「我们从开播就在看」的场次登记 covered，否则 LRC 补抓会跳过 ⇒ 前面那段永久漏分。
+    startMs: parseBj(x.startTime),
+  })).filter((x) => x.liveId && inShard(x.liveId));
+}
+
+/** 在播列表（兜底源，2026-12-31 加）：口袋官方 getLiveList（record:false）+ SCRAPE_PROXY。
+ *  跨年夜日志实测：48fan 的 /api/member-lives 在部分 runner IP 上整轮（5.5h）返回空
+ *  ⇒ 那几片的「在播」恒 0、新开播的房间永远连不上（只能等回放补）。
+ *  官方接口只收 status=2（直播中）的场次；走 lib/api.mjs（自动用 SCRAPE_PROXY 国内出口）。 */
+async function fetchLivesOfficial() {
+  const token = process.env.POCKET48_TOKEN || '';
+  if (!token) { say('  ⚠️ 没配 POCKET48_TOKEN，官方在播兜底不可用'); return []; }
+  try {
+    const { postJson } = await import('./lib/api.mjs');
+    let list = [];
+    try {
+      const r = await postJson('/live/api/v1/live/getLiveList', { debug: true, next: '0', record: false }, { token, retries: 1 });
+      list = ((r && r.content && r.content.liveList) || []);
+    } catch (e) {
+      say('  ⚠️ 官方在播列表(debug)失败：' + String((e && e.message) || e).slice(0, 80));
+    }
+    if (!list.length) {
+      // debug 模式偶尔返回空（live-now-push 踩过），退回普通列表
+      const r2 = await postJson('/live/api/v1/live/getLiveList', { next: '0' }, { token, retries: 1 });
+      list = ((r2 && r2.content && r2.content.liveList) || []);
+    }
+    return list.map((x) => ({
+      liveId: String(x && x.liveId || ''),
+      nick: String((x && x.userInfo && x.userInfo.nickname) || ''),
+      status: String((x && x.status) || ''),
+      online: 0,
+      startMs: Number(x && x.ctime) || 0,
+    })).filter((x) => x.liveId && Number(x.status) === 2 && inShard(x.liveId));
+  } catch (e) {
+    say('  ⚠️ 官方在播兜底失败：' + String((e && e.message) || e).slice(0, 90));
+    return [];
+  }
+}
+
+/** 在播列表 = 48fan 主源；主源为空/失败时用官方接口兜底（并集去重） */
 async function fetchLives() {
-    const d = await f48Json('/api/member-lives');
-    return (d.lives || []).map((x) => ({
-      liveId: String(x.liveId),
-      nick: String(x.nickname || ''),
-      status: x.statusText || '',
-      online: Number(x.onlineNum) || 0,
-      // startTime 是北京时间 'YYYY-MM-DD HH:mm'（分钟精度）。
-      // 🔴 只对「我们从开播就在看」的场次登记 covered，否则 LRC 补抓会跳过 ⇒ 前面那段永久漏分。
-      startMs: parseBj(x.startTime),
-    })).filter((x) => x.liveId && inShard(x.liveId));
+  let list = [];
+  try { list = await fetchLives48fan(); } catch (e) {
+    say('⚠️ 48fan 在播列表失败：' + String((e && e.message) || e).slice(0, 90));
+  }
+  if (!list.length) {
+    const off = await fetchLivesOfficial();
+    if (off.length) { say(`🛟 48fan 在播为空 → 官方 getLiveList 兜底 ${off.length} 场（本片）`); list = off; }
+  }
+  return list;
 }
 
 /** 建立观看会话（拿到会话后才能开 SSE） */
@@ -213,7 +272,8 @@ async function attach(room) {
 
   room.state = 'connecting';
   room.tries = (room.tries || 0) + 1;
-  const clientId = room.clientId || (room.clientId = uuid());
+  // 确定性 clientId（见 stableClientId 注释）：跨轮重启复用 48fan 旧会话、不占新建配额
+  const clientId = room.clientId || (room.clientId = stableClientId(room.liveId));
 
   try {
     const s = await startSession(room.liveId, clientId);
@@ -247,15 +307,19 @@ function onStreamEnd(room, e) {
 
   const msg = String((e && e.message) || e || '流结束').slice(0, 80);
   const is429 = /429/.test(msg);
+  // 429 指数冷却（2026-12-31 加）：原来固定 30 秒冷却，跨年夜高峰时每 30 秒撞一次、连撞 2 小时；
+  // 改成连续 429 逐次拉长（30s→48s→…→最多 3 分钟），成功连上就清零（见 consume 里 consec429 = 0）。
+  if (is429) consec429++;
+  const wait429 = Math.min(180000, 30000 * Math.pow(1.6, Math.min(consec429 - 1, 6)));
   // 404 = 48fan 那边这个房间的会话没了 / 瞬时抽风。
   // 🔴 以前给 300 秒（5 分钟）的冷板凳：2026-11-08 实测 /start 的 404 是**瞬时**的
   //    （同一个 liveId 一分钟后再要就 200），5 分钟惩罚等于「抽一次就瞎 5 分钟」，
   //    一场 1 小时的直播被抽几次就只剩一两成实时覆盖率。改成 20 秒 + 换新 clientId 重来。
-  const wait = is429 ? 30000
+  const wait = is429 ? wait429
     : /404/.test(msg) ? 20000
     : Math.min(120000, 3000 * Math.pow(1.8, Math.min(room.tries || 1, 6)));
   if (/404/.test(msg)) room.clientId = uuid();   // 旧会话可能被对端清了，换一个再要
-  if (is429) { backoffUntil = Date.now() + 30000; say(`  ⏸ 触发 429，全局冷却 30 秒`); }
+  if (is429) { backoffUntil = Date.now() + wait429; say(`  ⏸ 触发 429（连续第 ${consec429} 次），全局冷却 ${Math.round(wait429 / 1000)} 秒`); }
   room.nextTryAt = Date.now() + wait;
   if (!is429 && ((room.tries || 0) <= 2 || (room.tries || 0) % 10 === 0)) {
     say(`  ✗ ${room.nick || room.liveId} ${msg}（第 ${room.tries || 0} 次，${Math.round(wait / 1000)}s 后再试）`);
@@ -286,6 +350,7 @@ async function consume(room, clientId) {
   room.state = 'live';
   room.nextTryAt = 0;
   room.tries = 0;
+  consec429 = 0;
   room.lastEvAt = Date.now();
   say(`  ● ${room.nick || room.liveId} 已连上（房间 ${rooms.size} 个，在线 ${roomStat().live}）`);
 
